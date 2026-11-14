@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Plot summarized VBUS tall-tower data from Converted_TT.
+"""Plot summarized VBUS tall-tower data from converted CSV files.
 
-The converted Campbell files are headerless and can be large. This program
+The converted Campbell files can be large. This program
 streams them one row at a time, retaining only one-minute means. It then
 plots trailing 30-minute means rather than raw samples.
 
@@ -17,10 +17,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
+import os
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 import matplotlib
@@ -31,10 +36,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-MISSING_VALUE = -7999.0
-TIME_COLUMNS = 4
+MISSING_VALUES = (-7999.0, -9999.0)
 ROLLING_WINDOW = timedelta(minutes=30)
-MAX_CO2_PPM = 5000.0
 MIN_OZONE_PPBV = 0.0
 MAX_OZONE_PPBV = 500.0
 OZONE_PPBV_PER_MV = 0.1
@@ -45,7 +48,7 @@ OZONE2_MV_OFFSET = 0 # Just used test value for now as it is broken
 SITE_LATITUDE_DEG = 40.7507
 SITE_LONGITUDE_DEG = -111.9014
 MOUNTAIN_TIME = ZoneInfo("America/Denver")
-DEFAULT_HAWTHORNE_DATA_FILE = Path(__file__).parent / "QHW.2026-10-09.CSV"
+SYNOPTIC_TIMESERIES_URL = "https://api.synopticdata.com/v2/stations/timeseries"
 
 RAW_COLUMN_LABELS = {
     "Fast": [
@@ -68,28 +71,31 @@ RAW_COLUMN_LABELS = {
 }
 
 
-def iter_dat_rows(path: Path):
-    """Yield a timestamp and numeric values from a headerless Campbell file."""
+def iter_csv_rows(path: Path, sensor_name: str):
+    """Yield timestamps and measurements from a converted Campbell CSV."""
+    columns = [label.split(" (", 1)[0] for label in RAW_COLUMN_LABELS[sensor_name]]
+    if sensor_name == "Ozone":
+        columns = ["Ozone1_mV", "Ozone2_mV", "Ozone1", "Ozone2"]
     with path.open(newline="") as data_file:
-        for line_number, row in enumerate(csv.reader(data_file), start=1):
-            if not row or all(not field.strip() for field in row):
-                continue
+        reader = csv.DictReader(data_file)
+        missing = set(["TIMESTAMP", *columns]) - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"Missing columns in {path}: {', '.join(sorted(missing))}")
+        for line_number, row in enumerate(reader, start=2):
             try:
-                year = int(float(row[0]))
-                day_of_year = int(float(row[1]))
-                hhmm = int(float(row[2]))
-                seconds = float(row[3])
-                timestamp = datetime(year, 1, 1) + timedelta(
-                    days=day_of_year - 1,
-                    hours=hhmm // 100,
-                    minutes=hhmm % 100,
-                    seconds=seconds,
-                )
-                values = np.asarray(row[TIME_COLUMNS:], dtype=float)
-            except (ValueError, IndexError) as exc:
+                timestamp = datetime.fromisoformat(row["TIMESTAMP"].replace("Z", "+00:00"))
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+                values = np.asarray([float(row[col]) if row[col].strip() else np.nan for col in columns])
+            except (ValueError, KeyError, AttributeError) as exc:
                 raise ValueError(f"Could not parse {path}:{line_number}") from exc
 
-            values[values == MISSING_VALUE] = np.nan
+            values[np.isin(values, MISSING_VALUES)] = np.nan
+            if sensor_name == "Fast":
+                if values[17] <= 0:
+                    values[17] = np.nan
+                if values[18] <= 0 or values[18] >= 100:
+                    values[18] = np.nan
             yield timestamp, values
 
 
@@ -106,6 +112,24 @@ def parse_utc_timestamp(value: str) -> datetime:
     return timestamp
 
 
+def select_files_for_start(files: list[Path], start: datetime | None, sensor_name: str) -> list[Path]:
+    """Keep daily files that could contain data at or after the UTC start.
+
+    Early files may begin at times other than midnight, so allow a full day
+    after each file's first record instead of comparing calendar dates.
+    """
+    if start is None:
+        return files
+    selected = []
+    for path in files:
+        first_row = next(iter_csv_rows(path, sensor_name), None)
+        if first_row is None:
+            print(f"Skipping empty file: {path}", flush=True)
+        elif first_row[0] + timedelta(days=1) >= start:
+            selected.append(path)
+    return selected
+
+
 def expand_bin_width(
     totals: np.ndarray, counts: np.ndarray, width: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -119,13 +143,13 @@ def expand_bin_width(
 
 
 def aggregate_to_minutes(
-    files: list[Path], start: datetime | None = None
+    files: list[Path], sensor_name: str, start: datetime | None = None
 ) -> tuple[list[datetime], np.ndarray]:
     """Stream files and return one-minute means, without retaining raw rows."""
     minute_bins: dict[datetime, tuple[np.ndarray, np.ndarray]] = {}
 
     for path in files:
-        for timestamp, values in iter_dat_rows(path):
+        for timestamp, values in iter_csv_rows(path, sensor_name):
             if start is not None and timestamp < start:
                 continue
             minute = timestamp.replace(second=0, microsecond=0)
@@ -142,7 +166,7 @@ def aggregate_to_minutes(
             minute_bins[minute] = totals, counts
 
     if not minute_bins:
-        raise ValueError("No data found")
+        return [], np.empty((0, 0))
 
     timestamps = sorted(minute_bins)
     width = max(len(minute_bins[timestamp][0]) for timestamp in timestamps)
@@ -183,40 +207,53 @@ def rolling_mean(
 
 
 def load_hawthorne_ozone(
-    path: Path, start: datetime, end: datetime
+    start: datetime, end: datetime, token: str | None
 ) -> tuple[list[datetime], np.ndarray]:
-    """Load Hawthorne hourly ozone from a downloaded DEQ/Synoptic CSV file.
-
-    The downloaded QHW CSV uses UTC ISO timestamps and ppb ozone values. Both
-    ozone set columns are supported; the first finite value in each record is
-    used. Only observations within the CR3000 UTC time span are returned.
-    """
-    if not path.is_file():
-        print(f"Hawthorne ozone file not found: {path}", flush=True)
+    """Fetch QHW ozone observations overlapping the tower's UTC time span."""
+    if not token:
+        print("Set SYNOPTIC_TOKEN to load Hawthorne ozone from the API.", flush=True)
         return [], np.array([], dtype=float)
-
+    params = {
+        "stid": "QHW", "vars": "ozone_concentration", "token": token,
+        "start": start.strftime("%Y%m%d%H%M"),
+        "end": (end + timedelta(minutes=1)).strftime("%Y%m%d%H%M"),
+        "obtimezone": "UTC",
+    }
+    try:
+        with urlopen(f"{SYNOPTIC_TIMESERIES_URL}?{urlencode(params)}", timeout=30) as response:
+            payload = json.load(response)
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        print("Could not retrieve Hawthorne ozone from Synoptic.", flush=True)
+        return [], np.array([], dtype=float)
+    summary = payload.get("SUMMARY", {})
+    if summary.get("RESPONSE_CODE") != 1:
+        print("Synoptic returned no Hawthorne data or rejected the request; check the token and date range.", flush=True)
+        return [], np.array([], dtype=float)
+    units = str(payload.get("UNITS", {}).get("ozone_concentration", "")).lower().strip()
+    if units in ("ppb", "ppbv"):
+        factor = 1.0
+    elif units in ("ppm", "ppmv"):
+        factor = 1000.0
+    else:
+        print(f"Unrecognized Synoptic ozone units: {units!r}; skipping comparison.", flush=True)
+        return [], np.array([], dtype=float)
     timestamps: list[datetime] = []
     ozone_ppbv: list[float] = []
-    with path.open(newline="") as data_file:
-        rows = csv.DictReader(
-            (line for line in data_file if not line.startswith("#"))
-        )
-        for row in rows:
+    for station in payload.get("STATION", []):
+        observations = station.get("OBSERVATIONS", {})
+        keys = sorted(k for k in observations if k.startswith("ozone_concentration_set_"))
+        for index, time_string in enumerate(observations.get("date_time", [])):
             try:
-                timestamp = datetime.fromisoformat(
-                    row["Date_Time"].replace("Z", "+00:00")
-                ).astimezone(timezone.utc).replace(tzinfo=None)
-            except (KeyError, TypeError, ValueError):
+                timestamp = datetime.fromisoformat(time_string.replace("Z", "+00:00"))
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+            except (AttributeError, TypeError, ValueError):
                 continue
-
             ozone = None
-            for column in (
-                "ozone_concentration_set_1",
-                "ozone_concentration_set_2",
-            ):
+            for key in keys:
                 try:
-                    candidate = float(row[column])
-                except (KeyError, TypeError, ValueError):
+                    candidate = float(observations[key][index]) * factor
+                except (IndexError, TypeError, ValueError):
                     continue
                 if np.isfinite(candidate):
                     ozone = candidate
@@ -225,46 +262,9 @@ def load_hawthorne_ozone(
                 continue
             if start <= timestamp <= end:
                 timestamps.append(timestamp)
-                ozone_ppbv.append(
-                    float(np.clip(ozone, MIN_OZONE_PPBV, MAX_OZONE_PPBV))
-                )
+                ozone_ppbv.append(ozone)
 
     return timestamps, np.asarray(ozone_ppbv, dtype=float)
-
-
-def add_fast_derived_products(data: np.ndarray) -> np.ndarray:
-    """Add CO2 ppm and relative humidity to fast-table minute means."""
-    if data.shape[1] < 22:
-        return data
-
-    co2_density = data[:, 17]
-    h2o_density = data[:, 18]
-    air_temperature_c = data[:, 20]
-    air_pressure_kpa = data[:, 21]
-    temperature_k = air_temperature_c + 273.15
-
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        co2_ppm = co2_density * 8.314462618 * temperature_k / (44.01 * air_pressure_kpa)
-        vapor_pressure_hpa = h2o_density * 461.5 * temperature_k / 100000.0
-        saturation_pressure_hpa = 6.1121 * np.exp(
-            (18.678 - air_temperature_c / 234.5)
-            * (air_temperature_c / (257.14 + air_temperature_c))
-        )
-        relative_humidity = 100.0 * vapor_pressure_hpa / saturation_pressure_hpa
-
-    invalid = (
-        ~np.isfinite(co2_density)
-        | ~np.isfinite(h2o_density)
-        | ~np.isfinite(air_temperature_c)
-        | ~np.isfinite(air_pressure_kpa)
-        | (temperature_k <= 0)
-        | (air_pressure_kpa <= 0)
-    )
-    co2_ppm[invalid] = np.nan
-    relative_humidity[invalid] = np.nan
-    co2_ppm[(co2_ppm <= 0.0) | (co2_ppm > MAX_CO2_PPM)] = np.nan
-    relative_humidity = np.clip(relative_humidity, 0.0, 100.0)
-    return np.column_stack((data[:, :18], co2_ppm, data[:, 18:19], relative_humidity, data[:, 19:]))
 
 
 def limit_ozone_ppbv(data: np.ndarray) -> np.ndarray:
@@ -295,8 +295,6 @@ def add_ozone_calibration(data: np.ndarray) -> np.ndarray:
 
 def labels_for(sensor_name: str, column_count: int) -> list[str]:
     labels = RAW_COLUMN_LABELS[sensor_name]
-    if sensor_name == "Fast" and column_count >= 29:
-        labels = labels[:18] + ["CO2 (ppm)", labels[18], "Relative Humidity (%)"] + labels[19:]
     return labels[:column_count] + [
         f"Column {index + 1}" for index in range(len(labels), column_count)
     ]
@@ -459,11 +457,11 @@ def plot_fast_sonic_rolling_means(
     plt.close(figure)
 
 
-def plot_fast_co2_rh_rolling_means(
+def plot_fast_co2_h2o_rolling_means(
     timestamps: list[datetime], rolling_data: np.ndarray, output_directory: Path
 ) -> None:
-    """Plot only the requested CO2 ppm and relative-humidity rolling means."""
-    columns = [18, 20]
+    """Plot CO2 and H2O density rolling means."""
+    columns = [17, 18]
     labels = labels_for("Fast", rolling_data.shape[1])
     columns = [column for column in columns if column < rolling_data.shape[1]]
     figure, axes = plt.subplots(2, 1, sharex=True, figsize=(14, 7), squeeze=False)
@@ -472,10 +470,10 @@ def plot_fast_co2_rh_rolling_means(
         axis.set_ylabel(labels[column_index])
         format_axes(axis, timestamps)
 
-    figure.suptitle("CO2 and relative humidity: trailing 30-minute rolling means")
+    figure.suptitle("CO2 and H2O densities: trailing 30-minute rolling means")
     figure.tight_layout()
     figure.savefig(
-        output_directory / "fast_co2_rh_30min_rolling_mean.png",
+        output_directory / "fast_co2_h2o_density_30min_rolling_mean.png",
         dpi=150,
         bbox_inches="tight",
     )
@@ -599,8 +597,8 @@ def main() -> None:
         "data_directory",
         nargs="?",
         type=Path,
-        default="/Users/tomw/Documents/VBUS/LEMSv3/Data/FleetBlock_Data/TallTower",
-        help="directory containing converted .dat files (default: Converted_TT)",
+        default="/Users/tomw/Documents/VBUS/LEMSv3/Data/FleetBlock_Data/TallTower/Campbell",
+        help="directory containing converted CSV files",
     )
     parser.add_argument(
         "--output-directory",
@@ -618,21 +616,12 @@ def main() -> None:
         action="store_true",
         help="skip the high-volume 20 Hz Fast table",
     )
-    parser.add_argument(
-        "--hawthorne-file",
-        type=Path,
-        default=DEFAULT_HAWTHORNE_DATA_FILE,
-        help=(
-            "downloaded QHW Hawthorne CSV (default: "
-            f"{DEFAULT_HAWTHORNE_DATA_FILE.name} beside this script)"
-        ),
-    )
     args = parser.parse_args()
 
     families = {
-        "Fast": "CSV_Fast_20Hz*.dat",
-        "CNR4": "CSV_CNR4_0p1Hz*.dat",
-        "Ozone": "CSV_Ozone_0p5Hz*.dat",
+        "Fast": "Fast_20Hz_*.csv",
+        "CNR4": "CNR4_0p1Hz_*.csv",
+        "Ozone": "Ozone_0p5Hz_*.csv",
     }
     files_by_family = {
         name: sorted(args.data_directory.glob(pattern))
@@ -641,16 +630,25 @@ def main() -> None:
     if args.skip_fast:
         files_by_family["Fast"] = []
     if not any(files_by_family.values()):
-        parser.error(f"No expected .dat files found in {args.data_directory}")
+        parser.error(f"No expected CSV files found in {args.data_directory}")
+
+    if args.start is not None:
+        for name, files in files_by_family.items():
+            selected = select_files_for_start(files, args.start, name)
+            print(f"{name}: selected {len(selected)} of {len(files)} files for start time.", flush=True)
+            files_by_family[name] = selected
+        if not any(files_by_family.values()):
+            parser.error(f"No daily files can contain data at or after {args.start} UTC")
 
     args.output_directory.mkdir(parents=True, exist_ok=True)
     for sensor_name, files in files_by_family.items():
         if not files:
             continue
         print(f"Processing {sensor_name} ({len(files)} files)...", flush=True)
-        timestamps, minute_data = aggregate_to_minutes(files, args.start)
-        if sensor_name == "Fast":
-            minute_data = add_fast_derived_products(minute_data)
+        timestamps, minute_data = aggregate_to_minutes(files, sensor_name, args.start)
+        if not timestamps:
+            print(f"No {sensor_name} records at or after the start time.", flush=True)
+            continue
         if sensor_name == "Ozone":
             minute_data = add_ozone_calibration(minute_data)
             minute_data = limit_ozone_ppbv(minute_data)
@@ -660,16 +658,16 @@ def main() -> None:
         rolling_data = rolling_mean(timestamps, minute_data, ROLLING_WINDOW)
         if sensor_name == "Fast":
             plot_fast_sonic_rolling_means(timestamps, rolling_data, args.output_directory)
-            plot_fast_co2_rh_rolling_means(timestamps, rolling_data, args.output_directory)
+            plot_fast_co2_h2o_rolling_means(timestamps, rolling_data, args.output_directory)
             plot_irga_wind_rose(minute_data, args.output_directory)
         elif sensor_name == "CNR4":
             if minute_data.shape[1] > 12:
                 rolling_data[~valid_albedo, 12] = np.nan
             plot_cnr4_rolling_means(timestamps, rolling_data, args.output_directory)
         elif sensor_name == "Ozone":
-            print(f"Loading Hawthorne hourly ozone from {args.hawthorne_file}...", flush=True)
+            print("Loading Hawthorne ozone from Synoptic...", flush=True)
             deq_timestamps, deq_ozone_ppbv = load_hawthorne_ozone(
-                args.hawthorne_file, timestamps[0], timestamps[-1]
+                timestamps[0], timestamps[-1], os.environ.get("SYNOPTIC_TOKEN")
             )
             plot_ozone_rolling_means(
                 timestamps,
