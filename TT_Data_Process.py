@@ -55,14 +55,15 @@ def process_campbell_data(input_file, input_folder=None, output_folder=None):
             # Strip the numbers from the end of the input file name and append the date of the first sample.
             base_name = re.sub(r"\d+$", "", input_file.stem).rstrip("_")
             # Add the date of the first sample to the base name
-            dated_name = f"{base_name}_{first_timestamp:%Y-%m-%d}"
+            dated_name = f"{base_name}_{first_timestamp:%Y_%m_%d_%H%M}"
             csv_file_path = output_folder / f"{dated_name}.csv"
             counter = 2
             # Check if the CSV file already exists, and if so, append a counter to the name
             while csv_file_path.exists():
                 csv_file_path = output_folder / f"{dated_name}_{counter}.csv"
                 counter += 1
-            df.to_csv(csv_file_path, index=False)
+            # Column names are stored in the dataset's separate header files.
+            df.to_csv(csv_file_path, index=False, header=False)
 
             toa5_file_path.unlink()  # Delete the TOA5 file after processing
 
@@ -72,7 +73,7 @@ def process_campbell_data(input_file, input_folder=None, output_folder=None):
         print(f"Error processing {input_file}: {e}")
 
 # Plug the file path in to process the data
-folder = Path("/Volumes/TomW/Raw/11_03")
+folder = Path("/Users/tomw/Desktop/11-16/Pop-Up_Campbell")
 files = [path.name for path in folder.iterdir() if path.is_file() and path.suffix == '.dat']
 
 

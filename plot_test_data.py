@@ -20,6 +20,7 @@ import csv
 import json
 import math
 import os
+import tempfile
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -49,6 +50,8 @@ SITE_LATITUDE_DEG = 40.7507
 SITE_LONGITUDE_DEG = -111.9014
 MOUNTAIN_TIME = ZoneInfo("America/Denver")
 SYNOPTIC_TIMESERIES_URL = "https://api.synopticdata.com/v2/stations/timeseries"
+DEFAULT_HAWTHORNE_CACHE = Path(__file__).resolve().parent / "hawthorne_ozone.csv"
+DEFAULT_HAWTHORNE_FILE = Path(__file__).resolve().parent / "QHW.2026-11-16.csv"
 
 RAW_COLUMN_LABELS = {
     "Fast": [
@@ -265,6 +268,71 @@ def load_hawthorne_ozone(
                 ozone_ppbv.append(ozone)
 
     return timestamps, np.asarray(ozone_ppbv, dtype=float)
+
+
+def read_hawthorne_download(path: Path) -> dict[datetime, float]:
+    """Read ozone in ppb from a downloaded Synoptic QHW CSV."""
+    if not path.is_file():
+        return {}
+    observations = {}
+    with path.open(newline="", encoding="utf-8-sig") as data_file:
+        rows = csv.DictReader(line for line in data_file if not line.startswith("#"))
+        for row in rows:
+            try:
+                timestamp = datetime.fromisoformat(row["Date_Time"].replace("Z", "+00:00"))
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+            except (KeyError, TypeError, ValueError):
+                continue
+            for column in ("ozone_concentration_set_1", "ozone_concentration_set_2"):
+                try:
+                    value = float(row[column])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if np.isfinite(value):
+                    observations[timestamp] = value
+                    break
+    return observations
+
+
+def read_hawthorne_cache(path: Path) -> dict[datetime, float]:
+    """Read saved UTC ozone observations in ppbv."""
+    if not path.is_file():
+        return {}
+    observations = {}
+    with path.open(newline="", encoding="utf-8") as data_file:
+        for row in csv.DictReader(data_file):
+            try:
+                timestamp = datetime.fromisoformat(row["timestamp_utc"].replace("Z", "+00:00"))
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+                value = float(row["ozone_ppbv"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if np.isfinite(value):
+                observations[timestamp] = value
+    return observations
+
+
+def save_hawthorne_cache(path: Path, observations: dict[datetime, float]) -> None:
+    """Atomically save all cached ozone observations in timestamp order."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", newline="", encoding="utf-8", dir=path.parent, delete=False
+        ) as data_file:
+            temporary_path = Path(data_file.name)
+            writer = csv.writer(data_file)
+            writer.writerow(["timestamp_utc", "ozone_ppbv"])
+            writer.writerows(
+                (timestamp.isoformat() + "Z", value)
+                for timestamp, value in sorted(observations.items())
+            )
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
 
 
 def limit_ozone_ppbv(data: np.ndarray) -> np.ndarray:
@@ -616,6 +684,18 @@ def main() -> None:
         action="store_true",
         help="skip the high-volume 20 Hz Fast table",
     )
+    parser.add_argument(
+        "--pull-data", action="store_true",
+        help="fetch Hawthorne ozone from Synoptic and update the local cache",
+    )
+    parser.add_argument(
+        "--hawthorne-cache", type=Path, default=DEFAULT_HAWTHORNE_CACHE,
+        help="saved Hawthorne ozone CSV (default: hawthorne_ozone.csv beside this script)",
+    )
+    parser.add_argument(
+        "--hawthorne-file", type=Path, default=DEFAULT_HAWTHORNE_FILE,
+        help="downloaded Synoptic QHW CSV (default: QHW.2026-11-16.csv beside this script)",
+    )
     args = parser.parse_args()
 
     families = {
@@ -665,10 +745,23 @@ def main() -> None:
                 rolling_data[~valid_albedo, 12] = np.nan
             plot_cnr4_rolling_means(timestamps, rolling_data, args.output_directory)
         elif sensor_name == "Ozone":
-            print("Loading Hawthorne ozone from Synoptic...", flush=True)
-            deq_timestamps, deq_ozone_ppbv = load_hawthorne_ozone(
-                timestamps[0], timestamps[-1], os.environ.get("SYNOPTIC_TOKEN")
-            )
+            cached = read_hawthorne_download(args.hawthorne_file)
+            cached.update(read_hawthorne_cache(args.hawthorne_cache))
+            print(f"Loaded {len(cached)} saved Hawthorne ozone observations.", flush=True)
+            if args.pull_data:
+                print("Loading Hawthorne ozone from Synoptic...", flush=True)
+                pulled_times, pulled_values = load_hawthorne_ozone(
+                    timestamps[0], timestamps[-1], os.environ.get("SYNOPTIC_TOKEN")
+                )
+                if pulled_times:
+                    cached.update(zip(pulled_times, pulled_values))
+                    save_hawthorne_cache(args.hawthorne_cache, cached)
+                    print(f"Saved {len(cached)} Hawthorne observations to {args.hawthorne_cache}.", flush=True)
+            if not cached:
+                print("No saved Hawthorne ozone; use --pull-data with SYNOPTIC_TOKEN to fetch it.", flush=True)
+            selected = sorted((t, v) for t, v in cached.items() if timestamps[0] <= t <= timestamps[-1])
+            deq_timestamps = [t for t, _ in selected]
+            deq_ozone_ppbv = np.asarray([v for _, v in selected], dtype=float)
             plot_ozone_rolling_means(
                 timestamps,
                 rolling_data,
