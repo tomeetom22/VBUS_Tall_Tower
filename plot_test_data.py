@@ -73,6 +73,21 @@ RAW_COLUMN_LABELS = {
     "Ozone": ["Ozone1_mV", "Ozone2_mV", "Ozone1 (ppbv)", "Ozone2 (ppbv)"],
 }
 
+# Some UTESpac header files use measurement heights instead of sensor names.
+FAST_ALIASES = dict(zip(
+    [label.split(" (", 1)[0] for label in RAW_COLUMN_LABELS["Fast"]],
+    [f"{component}_{height}" for height in (2, 5, 10, 17.5)
+     for component in ("Ux", "Uy", "Uz", "T_Sonic")]
+    + ["sonic_diag_17.5", "CO2_17.5", "H2O_17.5", "gas_diag_17.5",
+       "IRGA_AirTemp", "IRGA_AirPressure", "CO2Sig_17.5", "H2OSig_17.5",
+       "IRGA_CO2_Density_FastTemp", "BattVolt", "LoggerTemp"],
+))
+HEADER_FILES = {
+    "Fast": "Fast_20Hz_header.csv",
+    "CNR4": "CNR4_0p1Hz_header.csv",
+    "Ozone": "Ozone_0p5Hz_header.csv",
+}
+
 
 def iter_csv_rows(path: Path, sensor_name: str):
     """Yield timestamps and measurements from a converted Campbell CSV."""
@@ -80,11 +95,43 @@ def iter_csv_rows(path: Path, sensor_name: str):
     if sensor_name == "Ozone":
         columns = ["Ozone1_mV", "Ozone2_mV", "Ozone1", "Ozone2"]
     with path.open(newline="") as data_file:
-        reader = csv.DictReader(data_file)
-        missing = set(["TIMESTAMP", *columns]) - set(reader.fieldnames or [])
+        first_row = next(csv.reader(data_file), [])
+        data_file.seek(0)
+        if first_row and first_row[0].strip().lstrip("\ufeff") == "TIMESTAMP":
+            reader = csv.DictReader(data_file)
+            first_data_line = 2
+        else:
+            header_path = path.parent / HEADER_FILES[sensor_name]
+            with header_path.open(newline="") as header_file:
+                header = next(csv.reader(header_file))
+            header[0] = header[0].lstrip("\ufeff")
+            def converted_rows():
+                for fields in csv.reader(data_file):
+                    if len(fields) == len(header) + 3:
+                        try:
+                            year, day, hhmm = map(int, fields[:3])
+                            seconds = float(fields[3])
+                            if not (1 <= day <= (366 if date(year, 12, 31).timetuple().tm_yday == 366 else 365)
+                                    and 0 <= hhmm // 100 < 24 and 0 <= hhmm % 100 < 60
+                                    and 0 <= seconds < 60):
+                                raise ValueError("timestamp component out of range")
+                            timestamp = datetime(year, 1, 1) + timedelta(
+                                days=day - 1, hours=hhmm // 100,
+                                minutes=hhmm % 100, seconds=seconds,
+                            )
+                        except ValueError as exc:
+                            raise ValueError(f"Invalid timestamp in {path}: {fields[:4]}") from exc
+                        fields = [timestamp.isoformat(), *fields[4:]]
+                    yield dict(zip(header, fields))
+            reader = converted_rows()
+            first_data_line = 1
+        available = set(reader.fieldnames or []) if first_data_line == 2 else set(header)
+        columns = [name if name in available else FAST_ALIASES.get(name, name)
+                   for name in columns] if sensor_name == "Fast" else columns
+        missing = set(["TIMESTAMP", *columns]) - available
         if missing:
             raise ValueError(f"Missing columns in {path}: {', '.join(sorted(missing))}")
-        for line_number, row in enumerate(reader, start=2):
+        for line_number, row in enumerate(reader, start=first_data_line):
             try:
                 timestamp = datetime.fromisoformat(row["TIMESTAMP"].replace("Z", "+00:00"))
                 if timestamp.tzinfo is not None:
@@ -97,7 +144,7 @@ def iter_csv_rows(path: Path, sensor_name: str):
             if sensor_name == "Fast":
                 if values[17] <= 0:
                     values[17] = np.nan
-                if values[18] <= 0 or values[18] >= 100:
+                if values[18] >= 100:
                     values[18] = np.nan
             yield timestamp, values
 
@@ -665,7 +712,7 @@ def main() -> None:
         "data_directory",
         nargs="?",
         type=Path,
-        default="/Users/tomw/Documents/VBUS/LEMSv3/Data/FleetBlock_Data/TallTower/Campbell",
+        default="/Users/tomw/Documents/VBUS/UTESpac-master/siteTallTowerConverted",
         help="directory containing converted CSV files",
     )
     parser.add_argument(
@@ -704,7 +751,8 @@ def main() -> None:
         "Ozone": "Ozone_0p5Hz_*.csv",
     }
     files_by_family = {
-        name: sorted(args.data_directory.glob(pattern))
+        name: sorted(path for path in args.data_directory.glob(pattern)
+                     if not path.stem.lower().rstrip().endswith("header"))
         for name, pattern in families.items()
     }
     if args.skip_fast:
