@@ -2,16 +2,15 @@
 startDate = datetime(2026, 11, 24);
 endDate   = datetime(2026, 12, 1);
 matFolder = '/Users/tomw/Documents/VBUS/UTESpac-master/siteTallTowerConverted/output30';
-csvFolder = '/Users/tomw/Documents/VBUS/UTESpac-master/siteTallTowerConverted';
 filePattern = '*LPF_LinDet_*.mat';
 height = '17.5m';
 
 % Select planar-fit, WPL-corrected fluxes by header, not column number.
-fields = {'LHflux', 'Hflux', 'CO2flux'};
+fields = {'LHflux', 'Hflux', 'CO2flux', 'CNR4_0p1Hz'};
 names = {'HumidityFlux_withO2Corr_WPL_PF', "KinHeatFlux_Tson'wPF'", ...
-    "KinCO2Flux_WPL,wPF'CO2'"};
-times = repmat({datetime.empty(0, 1)}, 1, 3);
-values = cell(1, 3);
+    "KinCO2Flux_WPL,wPF'CO2'", {'NetRadiation', 'SW_Net'}};
+times = repmat({datetime.empty(0, 1)}, 1, numel(fields));
+values = cell(1, numel(fields));
 assert(endDate >= startDate, 'endDate must be on or after startDate.');
 startDate = dateshift(startDate, 'start', 'day');
 endDate = dateshift(endDate, 'start', 'day');
@@ -33,10 +32,17 @@ for i = 1:numel(files)
             warning('%s missing from %s', field, files(i).name);
             continue
         end
-        header = string(data.output.([field 'Header']));
-        col = find(startsWith(header, height) & contains(header, names{j}));
-        if numel(col) ~= 1
-            warning('Cannot uniquely find %s %s in %s', height, names{j}, files(i).name);
+        headerData = data.output.([field 'Header']);
+        header = string(headerData(1, :));
+        if j <= 3
+            col = find(startsWith(header, height) & contains(header, names{j}));
+        else
+            [found, col] = ismember(string(names{j}), header);
+            if ~all(found), col = []; end
+        end
+        expectedColumns = 1 + (j == 4);
+        if numel(col) ~= expectedColumns
+            warning('Cannot find requested %s columns in %s', field, files(i).name);
             continue
         end
         matrix = data.output.(field);
@@ -52,51 +58,23 @@ for i = 1:numel(files)
         end
         keep = t >= startDate & t < endDate + days(1);
         times{j} = [times{j}; t(keep)]; %#ok<AGROW>
-        values{j} = [values{j}; v(keep)]; %#ok<AGROW>
+        values{j} = [values{j}; v(keep, :)]; %#ok<AGROW>
     end
-end
-
-% CNR4 was excluded from this UTESpac run. Read the converted CSVs instead.
-% Each daily file may begin partway through the previous calendar day.
-radTime = datetime.empty(0, 1);
-netRadiation = [];
-radFiles = dir(fullfile(csvFolder, 'CNR4_0p1Hz_*.csv'));
-for i = 1:numel(radFiles)
-    dateText = regexp(radFiles(i).name, '\d{4}_\d{2}_\d{2}', 'match', 'once');
-    if isempty(dateText), continue; end
-    fileDate = datetime(dateText, 'InputFormat', 'yyyy_MM_dd');
-    if fileDate < startDate - days(1) || fileDate > endDate, continue; end
-    % Converted files use year, day of year, HHMM, seconds, then data.
-    raw = readmatrix(fullfile(radFiles(i).folder, radFiles(i).name));
-    t = datetime(raw(:, 1), 1, 1) + days(raw(:, 2) - 1) + ...
-        hours(floor(raw(:, 3) / 100)) + minutes(mod(raw(:, 3), 100)) + seconds(raw(:, 4));
-    keep = t >= startDate & t < endDate + days(1);
-    radTime = [radTime; t(keep)]; %#ok<AGROW>
-    netRadiation = [netRadiation; raw(keep, 17)]; %#ok<AGROW> % NetRadiation, W/m^2
 end
 
 figure;
 layout = tiledlayout(4, 1);
 labels = {'Latent heat (W/m^2)', 'Sensible heat (W/m^2)', ...
     'CO_2 flux (kg/m^2/s)', 'Net radiation (W/m^2)'};
-for j = 1:4
+for j = 1:numel(fields)
     ax = nexttile;
-    if j < 4
-        [t, order] = sort(times{j});
-        if isempty(t)
-            warning('No %s data in the selected range.', fields{j});
-            plot([startDate; endDate + days(1)], [NaN; NaN]);
-        else
-            plot(t, values{j}(order));
-        end
+    [t, order] = sort(times{j});
+    if isempty(t)
+        warning('No %s data in the selected range.', fields{j});
+        plot([startDate; endDate + days(1)], [NaN; NaN]);
     else
-        [t, order] = sort(radTime);
-        if isempty(t)
-            warning('No net radiation data in the selected range.');
-            plot([startDate; endDate + days(1)], [NaN; NaN]);
-        else
-            plot(t, netRadiation(order));
-        end
+        plot(t, values{j}(order, :));
+        if j == 4, legend('Total net', 'Shortwave net'); end
     end
     ylabel(labels{j});
     xlim([startDate, endDate + days(1)]);

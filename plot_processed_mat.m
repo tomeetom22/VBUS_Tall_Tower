@@ -2,8 +2,8 @@
 % Edit these settings, then run this script in MATLAB.
 folder = '/Users/tomw/Documents/VBUS/UTESpac-master/siteTallTowerConverted/output30';
 filePattern = '*LPF_LinDet_*.mat';  % Change to '*.mat' or another qualifier as needed
-field = 'Fast_20Hz';                     % Field in the output struct
-column = 20;                        % Data column (column 1 is time)
+field = 'CNR4_0p1Hz';                     % Field in the output struct
+column = 15;                        % Data column (column 1 is time)
 numDays = 7;                       % Calendar days ending with the latest file date
 
 files = dir(fullfile(folder, filePattern));
